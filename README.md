@@ -84,3 +84,7 @@ app.include_router(threads_router(hub, get_deps=get_deps), prefix="/api/threads"
 ```bash
 uv run pytest
 ```
+
+## License
+
+[MIT](LICENSE)
