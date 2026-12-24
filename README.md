@@ -1,0 +1,86 @@
+# threadcast
+
+Live, shared AI threads for [Pydantic AI](https://ai.pydantic.dev) and FastAPI. Open the same
+conversation in several tabs or devices: everyone sees the user's message, the answer as it streams,
+tool calls, Stop and errors.
+
+- **Runs outlive requests.** The agent runs in the background, so closing the tab doesn't stop it.
+- **Join at any time.** A tab opened mid-answer gets the history, catches up, then follows live.
+- **Reconnect without gaps.** Tabs resume from the last event they received.
+- **One history, on the server.** It's saved through Pydantic AI's `ConversationStore`. Stopped answers
+  are kept, and a failed run keeps the user's message.
+- **Standard events.** Streams carry [AG-UI](https://docs.ag-ui.com) events over SSE.
+
+## Install
+
+Not on PyPI yet:
+
+```bash
+uv add "threadcast @ git+https://github.com/vincentrivet/threadcast"
+```
+
+## Use
+
+```python
+from fastapi import FastAPI
+from pydantic_ai import Agent
+from pydantic_ai.conversation_store import InMemoryConversationStore
+from threadcast import ThreadHub, threads_router
+
+hub = ThreadHub(Agent("openai:gpt-5.2"), InMemoryConversationStore())  # or any ConversationStore
+app = FastAPI()
+app.include_router(threads_router(hub), prefix="/api/threads")
+```
+
+This example needs the `openai` extra: `uv add "pydantic-ai-slim[openai]"`.
+
+| Endpoint | Role |
+|---|---|
+| `GET /api/threads` and `POST /api/threads` | List and create threads |
+| `GET …/{id}` and `DELETE …/{id}` | Read (including `active_run_id`) and delete a thread |
+| `POST …/{id}/runs` with `{"message": "..."}` | Start an answer. `202 {run_id}`, or `409` if one is already running |
+| `POST …/{id}/runs/{run_id}/cancel` | Stop it, keeping the partial answer |
+| `GET …/{id}/events` | The thread's event stream (SSE), for every tab including the sender's |
+
+In the browser:
+
+```js
+const events = new EventSource(`/api/threads/${id}/events`);
+events.onmessage = (e) => render(JSON.parse(e.data)); // AG-UI events
+```
+
+A stream starts with a `MESSAGES_SNAPSHOT` that replaces everything shown so far. If an answer is in
+progress, its events follow from `RUN_STARTED`. `EventSource` resumes by itself after a network drop. To
+resume with a new `EventSource`, pass `?last_event_id=`.
+
+Browsers allow about 6 connections per host over HTTP/1.1, across all tabs. Close the stream while a tab
+is hidden, or serve over HTTP/2.
+
+### Agent dependencies
+
+`get_deps` is a FastAPI dependency that returns the agent's `deps` for each run:
+
+```python
+def get_deps(request: Request) -> MyDeps: ...
+
+app.include_router(threads_router(hub, get_deps=get_deps), prefix="/api/threads")
+```
+
+### Without the router
+
+`ThreadHub` has the same operations as methods: `create_thread`, `list_threads`, `get_thread`,
+`delete_thread`, `start_run` and `cancel_run`.
+
+## Limitations
+
+- **One process.** Channels are in memory, so run a single worker. An answer in progress is lost if the
+  server restarts.
+- **No per-user threads.** Anyone who can call the endpoints can read, write and delete every thread.
+  `include_router(..., dependencies=[...])` can protect the whole API, but not separate users.
+- **Memory.** A thread's channel stays in memory until the thread is deleted or the process ends.
+
+## Develop
+
+```bash
+uv run pytest
+```
