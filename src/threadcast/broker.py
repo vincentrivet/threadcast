@@ -33,7 +33,7 @@ class ThreadNotFound(Exception):
 
 @dataclass(eq=False)
 class Subscriber:
-    queue: asyncio.Queue[Item | None] = field(default_factory=asyncio.Queue)
+    queue: asyncio.Queue[Item | None] = field(default_factory=asyncio.Queue[Item | None])
     """`None` is a sentinel telling the SSE endpoint to close the stream (eviction)."""
 
 
@@ -45,16 +45,20 @@ class ThreadChannel:
     taken synchronously (no `await` between snapshot, replay and subscribe)."""
     max_queue: int
     """A subscriber lagging further behind than this is evicted."""
+    scope: str | None = None
+    """Whose thread this is (the stored conversation's `scope`). It never changes for a thread."""
     epoch: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     """Identifies this channel's numbering. `seq` restarts at 0 with every new channel (e.g. after a
     server restart), so an id from another epoch must never be compared with `seq`."""
     seq: int = 0
-    buffer: list[Item] = field(default_factory=list)
+    buffer: list[Item] = field(default_factory=list[Item])
     """Events of the current (or last) run. Cleared when a new run starts."""
-    subscribers: set[Subscriber] = field(default_factory=set)
+    subscribers: set[Subscriber] = field(default_factory=set[Subscriber])
     active_run_id: str | None = None
     cancel_token: CancellationToken | None = None
     task: asyncio.Task[None] | None = None
+    closed: bool = False
+    """Set when the thread is deleted: a run that is still winding down must not save anything."""
 
     def event_id(self, seq: int) -> str:
         """The SSE `id:` of an event, which clients send back to resume."""
@@ -110,10 +114,20 @@ class ThreadChannel:
     def unsubscribe(self, sub: Subscriber) -> None:
         self.subscribers.discard(sub)
 
+    def disconnect(self) -> None:
+        """End every subscriber's stream."""
+        for sub in self.subscribers:
+            sub.queue.put_nowait(None)
+        self.subscribers.clear()
+
+
+Loaded = tuple[str | None, list[ModelMessage]]
+"""A stored thread's scope and history."""
+
 
 class InMemoryBroker:
-    def __init__(self, load_history: Callable[[str], Awaitable[list[ModelMessage] | None]], *, max_queue: int) -> None:
-        self._load_history = load_history
+    def __init__(self, load: Callable[[str], Awaitable[Loaded | None]], *, max_queue: int) -> None:
+        self._load = load
         self._max_queue = max_queue
         self._channels: dict[str, ThreadChannel] = {}
         self._load_lock = asyncio.Lock()
@@ -124,21 +138,26 @@ class InMemoryBroker:
         async with self._load_lock:
             if (ch := self._channels.get(thread_id)) is not None:
                 return ch
-            history = await self._load_history(thread_id)
-            if history is None:
+            loaded = await self._load(thread_id)
+            if loaded is None:
                 raise ThreadNotFound(thread_id)
+            scope, history = loaded
             ch = self._channels[thread_id] = ThreadChannel(
-                thread_id=thread_id, history=history, max_queue=self._max_queue
+                thread_id=thread_id, history=history, max_queue=self._max_queue, scope=scope
             )
             return ch
 
     def peek(self, thread_id: str) -> ThreadChannel | None:
         return self._channels.get(thread_id)
 
+    def channels(self) -> list[ThreadChannel]:
+        return list(self._channels.values())
+
     def drop(self, thread_id: str) -> None:
+        """Forget a deleted thread: stop its run and end its subscribers' streams."""
         ch = self._channels.pop(thread_id, None)
         if ch is not None:
+            ch.closed = True
             if ch.cancel_token is not None:
                 ch.cancel_token.cancel()
-            for sub in list(ch.subscribers):
-                sub.queue.put_nowait(None)
+            ch.disconnect()

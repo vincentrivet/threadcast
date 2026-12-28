@@ -2,7 +2,8 @@
 
 import asyncio
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 
 import httpx
 import pytest
@@ -10,43 +11,53 @@ import uvicorn
 from fastapi import FastAPI, Header
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.conversation_store import InMemoryConversationStore
-from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.function import FunctionModel
 
+from support import PausableStream, eventually, stored
 from threadcast import ThreadHub, threads_router
 
 API = "/api/threads"
+ADA, BOB = {"X-User": "ada"}, {"X-User": "bob"}
 
 
-async def _echo_instructions(messages, info: AgentInfo) -> AsyncIterator[str]:
-    for word in (info.instructions or "").split():
-        await asyncio.sleep(0.05)
-        yield word + " "
+@dataclass
+class Served:
+    client: httpx.AsyncClient
+    """Signed in as ada, unless a request says otherwise."""
+    hub: ThreadHub[str]
+    model: PausableStream
+    stop: Callable[[], Awaitable[None]]
+    """Stop the server, as a deploy does."""
 
 
 @pytest.fixture
-async def client():
-    agent = Agent(FunctionModel(stream_function=_echo_instructions), deps_type=str)
+async def served() -> AsyncIterator[Served]:
+    model = PausableStream(words=None)
+    agent = Agent(FunctionModel(stream_function=model.stream), deps_type=str)
 
     @agent.instructions
     def greet(ctx: RunContext[str]) -> str:
         return f"hello {ctx.deps} and welcome"
 
-    def current_user(x_user: str = Header(default="nobody")) -> str:
+    def current_user(x_user: str = Header()) -> str:
         return x_user
 
+    hub = ThreadHub(agent, InMemoryConversationStore())
     app = FastAPI()
-    app.include_router(
-        threads_router(ThreadHub(agent, InMemoryConversationStore()), get_deps=current_user), prefix=API
-    )
+    app.include_router(threads_router(hub, get_deps=current_user, get_scope=current_user), prefix=API)
     server = uvicorn.Server(uvicorn.Config(app, port=0, log_level="warning"))
     task = asyncio.create_task(server.serve())
-    while not server.started:
+    while not server.started:  # noqa: ASYNC110 (uvicorn has no event for it)
         await asyncio.sleep(0.01)
     port = server.servers[0].sockets[0].getsockname()[1]
-    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5) as c:
-        yield c
-    server.should_exit = True
-    await task
+
+    async def stop() -> None:
+        server.should_exit = True
+        await task
+
+    async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{port}", timeout=5, headers=ADA) as client:
+        yield Served(client, hub, model, stop)
+    await stop()
 
 
 async def follow(client: httpx.AsyncClient, url: str) -> list[tuple[str, dict]]:
@@ -66,16 +77,21 @@ async def follow(client: httpx.AsyncClient, url: str) -> list[tuple[str, dict]]:
     return events
 
 
-async def test_run_streams_to_every_tab_with_deps(client):
+async def test_run_streams_to_every_tab_with_deps(served):
+    client, model = served.client, served.model
     thread = (await client.post(API)).json()
     url = f"{API}/{thread['id']}"
     tabs = [asyncio.create_task(follow(client, f"{url}/events")) for _ in range(2)]
-    await asyncio.sleep(0.2)
+    ch = await served.hub.channel(thread["id"], scope="ada")
+    await eventually(lambda: len(ch.subscribers) == 2)
 
-    r = await client.post(f"{url}/runs", json={"message": "hi"}, headers={"X-User": "ada"})
+    model.pause_before = 2
+    r = await client.post(f"{url}/runs", json={"message": "hi"})
     assert r.status_code == 202
+    await model.paused.wait()
     assert (await client.get(url)).json()["active_run_id"] == r.json()["run_id"]
     assert (await client.post(f"{url}/runs", json={"message": "again"})).status_code == 409
+    model.resume()
 
     a, b = await asyncio.gather(*tabs)
     assert a == b
@@ -97,11 +113,57 @@ async def _take(lines: AsyncIterator[str], n: int) -> AsyncIterator[str]:
             return
 
 
-async def test_errors(client):
-    for method, path in [("GET", "/nope"), ("DELETE", "/nope"), ("GET", "/nope/events"), ("POST", "/nope/runs/x/cancel")]:
+async def test_errors(served):
+    client = served.client
+    for method, path in [
+        ("GET", "/nope"),
+        ("DELETE", "/nope"),
+        ("GET", "/nope/events"),
+        ("POST", "/nope/runs/x/cancel"),
+    ]:
         assert (await client.request(method, API + path)).status_code == 404
     assert (await client.post(f"{API}/nope/runs", json={"message": "hi"})).status_code == 404
     thread = (await client.post(API)).json()
     assert (await client.post(f"{API}/{thread['id']}/runs", json={"message": "  "})).status_code == 422
     assert (await client.delete(f"{API}/{thread['id']}")).status_code == 204
     assert (await client.get(API)).json() == []
+
+
+async def test_another_users_thread_is_not_found(served):
+    client, model = served.client, served.model
+    thread = (await client.post(API)).json()
+    url = f"{API}/{thread['id']}"
+    model.pause_before = 2
+    run_id = (await client.post(f"{url}/runs", json={"message": "hi"})).json()["run_id"]
+    await model.paused.wait()
+
+    assert (await client.get(API, headers=BOB)).json() == []
+    for method, path, body in [
+        ("GET", url, None),
+        ("GET", f"{url}/events", None),
+        ("POST", f"{url}/runs", {"message": "let me in"}),
+        ("POST", f"{url}/runs/{run_id}/cancel", None),
+        ("DELETE", url, None),
+    ]:
+        assert (await client.request(method, path, json=body, headers=BOB)).status_code == 404, (method, path)
+
+    # Ada's run was left alone.
+    assert (await client.get(url)).json()["active_run_id"] == run_id
+    model.resume()
+    await eventually(lambda: served.hub._broker.peek(thread["id"]).active_run_id is None)
+    assert len(await stored(served.hub, thread["id"])) == 2
+
+
+async def test_stopping_the_server_keeps_the_partial_answer(served):
+    client, model = served.client, served.model
+    thread = (await client.post(API)).json()
+    model.pause_before = 2
+    await client.post(f"{API}/{thread['id']}/runs", json={"message": "hi"})
+    await model.paused.wait()
+    ch = await served.hub.channel(thread["id"], scope="ada")
+    await eventually(lambda: any(e.type == "TEXT_MESSAGE_CONTENT" and e.delta == "ada " for _, e in ch.buffer))
+
+    await served.stop()
+    history = await stored(served.hub, thread["id"])
+    assert [type(m).__name__ for m in history] == ["ModelRequest", "ModelResponse"]
+    assert history[1].parts[0].content == "hello ada "
