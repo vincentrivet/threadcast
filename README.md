@@ -9,6 +9,7 @@ tool calls, Stop and errors.
 - **Reconnect without gaps.** Tabs resume from the last event they received.
 - **One history, on the server.** It's saved through Pydantic AI's `ConversationStore`. Stopped answers
   are kept, and a failed run keeps the user's message.
+- **Per-user threads.** Give the router the signed-in user, and each user only sees their own threads.
 - **Standard events.** Streams carry [AG-UI](https://docs.ag-ui.com) events over SSE.
 
 ## Install
@@ -63,26 +64,49 @@ is hidden, or serve over HTTP/2.
 ```python
 def get_deps(request: Request) -> MyDeps: ...
 
+
 app.include_router(threads_router(hub, get_deps=get_deps), prefix="/api/threads")
 ```
+
+### Per-user threads
+
+`get_scope` is a FastAPI dependency that returns whose threads a request may touch, usually the signed-in
+user's id:
+
+```python
+def get_scope(user: User = Depends(current_user)) -> str:
+    return user.id
+
+
+app.include_router(threads_router(hub, get_scope=get_scope), prefix="/api/threads")
+```
+
+A thread belongs to the scope it was created with. For anyone else it doesn't exist: every endpoint
+answers `404`. Raise `401` in the dependency for requests that aren't signed in. Without `get_scope`,
+every caller shares the same threads.
 
 ### Without the router
 
 `ThreadHub` has the same operations as methods: `create_thread`, `list_threads`, `get_thread`,
-`delete_thread`, `start_run` and `cancel_run`.
+`delete_thread`, `start_run` and `cancel_run`. Each takes the same `scope=`. To follow a thread, call
+`(await hub.channel(thread_id)).subscribe(None)` and read events from the subscriber's `queue`.
+
+Call `await hub.shutdown()` when your app stops. The router does it for you.
 
 ## Limitations
 
-- **One process.** Channels are in memory, so run a single worker. An answer in progress is lost if the
-  server restarts.
-- **No per-user threads.** Anyone who can call the endpoints can read, write and delete every thread.
-  `include_router(..., dependencies=[...])` can protect the whole API, but not separate users.
+- **One process.** Channels are in memory, so run a single worker.
+- **Restarts.** When the server stops, answers in progress are stopped and saved as far as they got. If
+  the process is killed instead, an answer in progress is lost, along with the message that asked for it.
 - **Memory.** A thread's channel stays in memory until the thread is deleted or the process ends.
 
 ## Develop
 
 ```bash
 uv run pytest
+uv run ruff check
+uv run ruff format
+uv run pyright
 ```
 
 ## License

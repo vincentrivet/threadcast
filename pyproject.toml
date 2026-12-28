@@ -19,8 +19,10 @@ build-backend = "hatchling.build"
 [dependency-groups]
 dev = [
     "httpx>=0.29.0",
+    "pyright>=1.1.414",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.8",
     "uvicorn>=0.57.0",
 ]
 
@@ -28,3 +30,17 @@ dev = [
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Header", "fastapi.Query"]
+
+[tool.pyright]
+include = ["src"]
+typeCheckingMode = "strict"
