@@ -39,7 +39,7 @@ This example needs the `openai` extra: `uv add "pydantic-ai-slim[openai]"`.
 |---|---|
 | `GET /api/threads` and `POST /api/threads` | List and create threads |
 | `GET …/{id}` and `DELETE …/{id}` | Read (including `active_run_id`) and delete a thread |
-| `POST …/{id}/runs` with `{"message": "..."}` | Start an answer. `202 {run_id}`, or `409` if one is already running |
+| `POST …/{id}/runs` with `{"message": "..."}` | Start an answer. `202 {run_id}`, `409` if one is already running, or `429` past a [limit](#limits) |
 | `POST …/{id}/runs/{run_id}/cancel` | Stop it, keeping the partial answer |
 | `GET …/{id}/events` | The thread's event stream (SSE), for every tab including the sender's |
 
@@ -85,11 +85,34 @@ A thread belongs to the scope it was created with. For anyone else it doesn't ex
 answers `404`. Raise `401` in the dependency for requests that aren't signed in. Without `get_scope`,
 every caller shares the same threads.
 
+### Limits
+
+```python
+hub = ThreadHub(
+    agent,
+    store,
+    run_timeout=300,  # stop an answer after 5 minutes
+    max_runs=50,  # answers in progress at once, for everyone
+    max_runs_per_scope=3,  # and for each user
+)
+```
+
+None of these is set by default.
+
+- An answer that passes `run_timeout` is stopped. What it wrote so far is kept, and every tab gets a
+  `RUN_ERROR` saying it took too long (`run_timed_out_message`).
+- Past `max_runs` or `max_runs_per_scope`, starting an answer is refused with `429`.
+- A thread with no tab open and no answer in progress leaves memory after `idle_seconds` (300 by default).
+  It stays in the store, and is loaded again when someone opens it.
+
+There is no rate limiting: use your app's middleware for that.
+
 ### Without the router
 
 `ThreadHub` has the same operations as methods: `create_thread`, `list_threads`, `get_thread`,
 `delete_thread`, `start_run` and `cancel_run`. Each takes the same `scope=`. To follow a thread, call
-`(await hub.channel(thread_id)).subscribe(None)` and read events from the subscriber's `queue`.
+`(await hub.channel(thread_id)).subscribe(None)` and read events from the subscriber's `queue`. Subscribe
+in that same expression: a channel nobody follows can be dropped from memory.
 
 Call `await hub.shutdown()` when your app stops. The router does it for you.
 
@@ -98,7 +121,6 @@ Call `await hub.shutdown()` when your app stops. The router does it for you.
 - **One process.** Channels are in memory, so run a single worker.
 - **Restarts.** When the server stops, answers in progress are stopped and saved as far as they got. If
   the process is killed instead, an answer in progress is lost, along with the message that asked for it.
-- **Memory.** A thread's channel stays in memory until the thread is deleted or the process ends.
 
 ## Develop
 

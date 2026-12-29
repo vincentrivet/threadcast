@@ -18,11 +18,6 @@ from threadcast.hub import RUN_FAILED_MESSAGE
 
 
 @pytest.fixture
-def model() -> PausableStream:
-    return PausableStream()
-
-
-@pytest.fixture
 def hub(model: PausableStream) -> ThreadHub[None]:
     return ThreadHub(Agent(FunctionModel(stream_function=model.stream)), InMemoryConversationStore())
 

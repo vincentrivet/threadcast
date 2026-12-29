@@ -154,6 +154,20 @@ async def test_another_users_thread_is_not_found(served):
     assert len(await stored(served.hub, thread["id"])) == 2
 
 
+async def test_too_many_runs_is_refused(served):
+    client, model = served.client, served.model
+    served.hub.max_runs = 1
+    first, second = (await client.post(API)).json(), (await client.post(API)).json()
+    model.pause_before = 2
+    assert (await client.post(f"{API}/{first['id']}/runs", json={"message": "hi"})).status_code == 202
+    await model.paused.wait()
+
+    assert (await client.post(f"{API}/{second['id']}/runs", json={"message": "hi"})).status_code == 429
+    model.resume()
+    await eventually(lambda: served.hub._broker.peek(first["id"]).active_run_id is None)
+    assert (await client.post(f"{API}/{second['id']}/runs", json={"message": "hi"})).status_code == 202
+
+
 async def test_stopping_the_server_keeps_the_partial_answer(served):
     client, model = served.client, served.model
     thread = (await client.post(API)).json()
