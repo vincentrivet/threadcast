@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sse_starlette import EventSourceResponse, ServerSentEvent
 
-from .hub import RunInProgress, ThreadHub, ThreadNotFound
+from .hub import RunInProgress, ThreadHub, ThreadNotFound, TooManyRuns
 
 
 class ThreadOut(BaseModel):
@@ -96,6 +96,8 @@ def threads_router(
             raise HTTPException(404, "Thread not found") from None
         except RunInProgress as e:
             raise HTTPException(409, f"A run is already in progress ({e.args[0]})") from None
+        except TooManyRuns:
+            raise HTTPException(429, "Too many answers are in progress. Try again in a moment.") from None
         return RunOut(run_id=run_id)
 
     @router.post("/{thread_id}/runs/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED)
@@ -120,14 +122,19 @@ def threads_router(
         - Pings are `ping` events rather than SSE comments, so clients can detect a dead connection.
         """
         try:
-            ch = await hub.channel(thread_id, scope=scope)
+            await hub.channel(thread_id, scope=scope)
         except ThreadNotFound:
             raise HTTPException(404, "Thread not found") from None
 
-        # The header is newer than the URL when the browser reconnects by itself.
-        sub = ch.subscribe(ch.parse_event_id(last_event_id or resume_from))
-
         async def stream() -> AsyncIterator[dict[str, str]]:
+            # Subscribe once the response is being sent, not before: a subscriber registered for a
+            # stream that never starts would never be removed, and would keep its channel in memory.
+            try:
+                ch = await hub.channel(thread_id, scope=scope)
+            except ThreadNotFound:  # deleted in between
+                return
+            # The header is newer than the URL when the browser reconnects by itself.
+            sub = ch.subscribe(ch.parse_event_id(last_event_id or resume_from))
             try:
                 while True:
                     item = await sub.queue.get()
